@@ -1,0 +1,116 @@
+name: Trigger Vercel deployments for all derivatives
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trigger-vercel-derivative-deployments
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'laopianzi217/turkiye-news'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository registry
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Trigger deployment in every derivative repository
+        env:
+          DERIVATIVE_ADMIN_TOKEN: ${{ secrets.DERIVATIVE_ADMIN_TOKEN }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          if [ -z "${DERIVATIVE_ADMIN_TOKEN:-}" ]; then
+            echo "DERIVATIVE_ADMIN_TOKEN is not configured." >&2
+            exit 1
+          fi
+
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const entries = JSON.parse(fs.readFileSync('data/derivatives.json', 'utf8'));
+          if (!Array.isArray(entries)) throw new Error('data/derivatives.json must be a JSON array');
+          const repos = entries.map(entry => typeof entry === 'string' ? entry : entry.repository);
+          if (repos.length === 0) throw new Error('No derivative repositories are registered.');
+          for (const repo of repos) {
+            if (typeof repo !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+              throw new Error('Invalid derivative repository: ' + repo);
+            }
+          }
+          fs.writeFileSync('/tmp/derivatives.txt', [...new Set(repos)].join('\n') + '\n');
+          console.log('Validated ' + new Set(repos).size + ' derivative repositories.');
+          NODE
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          succeeded=/tmp/deploy-triggered.txt
+          failed=/tmp/deploy-trigger-failed.txt
+          : > "$succeeded"
+          : > "$failed"
+
+          while IFS= read -r target || [ -n "$target" ]; do
+            [ -n "$target" ] || continue
+            echo "::group::Triggering Vercel deployment: $target"
+            git remote remove derivative 2>/dev/null || true
+            git remote add derivative "https://x-access-token:$DERIVATIVE_ADMIN_TOKEN@github.com/$target.git"
+
+            if ! git fetch --quiet derivative main; then
+              echo "Could not fetch main branch from $target." >&2
+              echo "$target (fetch failed)" >> "$failed"
+              git remote remove derivative
+              echo "::endgroup::"
+              continue
+            fi
+
+            if ! git checkout --quiet --detach FETCH_HEAD; then
+              echo "Could not check out $target main branch." >&2
+              echo "$target (checkout failed)" >> "$failed"
+              git remote remove derivative
+              echo "::endgroup::"
+              continue
+            fi
+
+            if ! git commit --quiet --allow-empty -m "chore: trigger initial Vercel deployment"; then
+              echo "Could not create deployment trigger commit for $target." >&2
+              echo "$target (commit failed)" >> "$failed"
+              git remote remove derivative
+              echo "::endgroup::"
+              continue
+            fi
+
+            if git push derivative HEAD:main; then
+              echo "Pushed an empty commit; Vercel Git integration should start a deployment."
+              echo "$target" >> "$succeeded"
+            else
+              echo "Could not push deployment trigger to $target." >&2
+              echo "$target (push failed)" >> "$failed"
+            fi
+
+            git remote remove derivative
+            echo "::endgroup::"
+          done < /tmp/derivatives.txt
+
+          {
+            echo "## Vercel deployment trigger results"
+            echo
+            echo "A successful push triggers the connected Vercel Git integration. Check each Vercel project for the final Ready status."
+            echo
+            echo "### Triggered"
+            if [ -s "$succeeded" ]; then sed 's/^/- /' "$succeeded"; else echo "- None"; fi
+            echo
+            echo "### Failed"
+            if [ -s "$failed" ]; then sed 's/^/- /' "$failed"; else echo "- None"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -s "$failed" ]; then
+            echo "One or more deployment triggers failed." >&2
+            exit 1
+          fi
+          echo "All derivative deployment triggers were pushed successfully."
