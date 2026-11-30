@@ -1,0 +1,92 @@
+name: Provision GitHub Pages for all sites
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: provision-github-pages
+  cancel-in-progress: false
+
+jobs:
+  provision:
+    if: github.repository == 'laopianzi217/turkiye-news'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository registry
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Enable GitHub Pages with Actions for the main site and all derivatives
+        env:
+          GH_TOKEN: ${{ secrets.DERIVATIVE_ADMIN_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "DERIVATIVE_ADMIN_TOKEN is missing." >&2
+            exit 1
+          fi
+
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const entries = JSON.parse(fs.readFileSync('data/derivatives.json', 'utf8'));
+          if (!Array.isArray(entries)) throw new Error('data/derivatives.json must be an array');
+          const repos = ['laopianzi217/turkiye-news', ...entries.map(x => typeof x === 'string' ? x : x.repository)];
+          const unique = [...new Set(repos)];
+          for (const repo of unique) {
+            if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new Error('Invalid repository: ' + repo);
+          }
+          fs.writeFileSync('/tmp/pages-repositories.txt', unique.join('\n') + '\n');
+          console.log('Validated ' + unique.length + ' repositories.');
+          NODE
+
+          succeeded=/tmp/pages-enabled.txt
+          failed=/tmp/pages-failed.txt
+          : > "$succeeded"
+          : > "$failed"
+
+          while IFS= read -r target; do
+            [ -n "$target" ] || continue
+            echo "::group::GitHub Pages: $target"
+            if current=$(gh api "repos/$target/pages" 2>/dev/null); then
+              build_type=$(printf '%s' "$current" | jq -r '.build_type // empty')
+              if [ "$build_type" = "workflow" ]; then
+                echo "GitHub Pages is already configured for GitHub Actions."
+                echo "$target (already enabled)" >> "$succeeded"
+              elif gh api --method PUT "repos/$target/pages" -f build_type=workflow >/dev/null; then
+                echo "Updated GitHub Pages source to GitHub Actions."
+                echo "$target (updated)" >> "$succeeded"
+              else
+                echo "Could not update GitHub Pages settings for $target." >&2
+                echo "$target" >> "$failed"
+              fi
+            elif gh api --method POST "repos/$target/pages" -f build_type=workflow >/dev/null; then
+              echo "Created GitHub Pages site using GitHub Actions."
+              echo "$target (created)" >> "$succeeded"
+            else
+              echo "Could not enable GitHub Pages for $target." >&2
+              echo "$target" >> "$failed"
+            fi
+            echo "::endgroup::"
+          done < /tmp/pages-repositories.txt
+
+          {
+            echo "## GitHub Pages provisioning"
+            echo
+            echo "### Enabled or already configured"
+            if [ -s "$succeeded" ]; then sed 's/^/- /' "$succeeded"; else echo "- None"; fi
+            echo
+            echo "### Failed"
+            if [ -s "$failed" ]; then sed 's/^/- /' "$failed"; else echo "- None"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -s "$failed" ]; then
+            echo "One or more repositories could not be configured." >&2
+            exit 1
+          fi
+          echo "GitHub Pages is configured for all registered sites."
