@@ -32,25 +32,38 @@ const sites = [
 ];
 
 const results = await Promise.all(sites.map(async (site) => {
-  try {
-    const response = await fetch(site.url, {
-      redirect: "follow",
-      signal: AbortSignal.timeout(20000),
-      headers: { "user-agent": "TurkiyeNews-UptimeMonitor/1.1" },
-    });
-    const contentType = response.headers.get("content-type") || "";
-    const html = await response.text();
-    const isHtml = contentType.includes("text/html") && /<html[\s>]/i.test(html);
-    return {
-      ...site,
-      ok: response.status === 200 && isHtml,
-      detail: response.status !== 200
+  const maxAttempts = 4;
+  let lastDetail = "Unknown error";
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const response = await fetch(site.url, {
+        redirect: "follow",
+        signal: AbortSignal.timeout(20000),
+        headers: { "user-agent": "TurkiyeNews-UptimeMonitor/1.1" },
+      });
+      const contentType = response.headers.get("content-type") || "";
+      const html = await response.text();
+      const isHtml = contentType.includes("text/html") && /<html[\s>]/i.test(html);
+
+      if (response.status === 200 && isHtml) {
+        return { ...site, ok: true, detail: attempt > 1 ? `OK (attempt ${attempt})` : "OK" };
+      }
+
+      lastDetail = response.status !== 200
         ? `HTTP ${response.status}`
-        : !isHtml ? `Unexpected response content-type: ${contentType || "missing"}` : "OK",
-    };
-  } catch (error) {
-    return { ...site, ok: false, detail: error?.message || String(error) };
+        : `Unexpected response content-type: ${contentType || "missing"}`;
+    } catch (error) {
+      lastDetail = error?.message || String(error);
+    }
+
+    if (attempt < maxAttempts) {
+      console.log(`Retrying ${site.url} in 5 seconds (attempt ${attempt + 1}/${maxAttempts}); latest result: ${lastDetail}`);
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+    }
   }
+
+  return { ...site, ok: false, detail: `${lastDetail} (after ${maxAttempts} attempts)` };
 }));
 
 const failures = results.filter((item) => !item.ok);
