@@ -1,0 +1,174 @@
+name: Provision Vercel derivative sites
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'data/derivatives.json'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Preview only; do not create Vercel projects'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vercel-derivative-provisioning
+  cancel-in-progress: false
+
+jobs:
+  provision:
+    if: github.repository == 'laopianzi217/turkiye-news'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out registry
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Validate registry and prepare project list
+        id: list
+        env:
+          DRY_RUN: \${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ -z "\${VERCEL_TOKEN:-}" ]; then
+            echo "VERCEL_TOKEN is missing." >&2
+            exit 1
+          fi
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const entries = JSON.parse(fs.readFileSync('data/derivatives.json', 'utf8'));
+          if (!Array.isArray(entries)) throw new Error('data/derivatives.json must be an array');
+          const seen = new Set();
+          const lines = [];
+          for (const entry of entries) {
+            const repository = typeof entry === 'string' ? entry : entry.repository;
+            if (typeof repository !== 'string' || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
+              throw new Error('Invalid derivative repository: ' + repository);
+            }
+            const project = typeof entry === 'string'
+              ? repository.split('/').at(-1).toLowerCase()
+              : (entry.vercel_project || repository.split('/').at(-1).toLowerCase());
+            if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(project)) {
+              throw new Error('Invalid Vercel project name: ' + project);
+            }
+            if (seen.has(project)) throw new Error('Duplicate Vercel project name in registry: ' + project);
+            seen.add(project);
+            lines.push(repository + '\t' + project);
+          }
+          fs.writeFileSync('/tmp/vercel-projects.tsv', lines.join('\n') + (lines.length ? '\n' : ''));
+          console.log('Validated ' + lines.length + ' registered derivative project(s).');
+          NODE
+        env:
+          VERCEL_TOKEN: \${{ secrets.VERCEL_TOKEN }}
+
+      - name: Create or verify Vercel projects
+        env:
+          VERCEL_TOKEN: \${{ secrets.VERCEL_TOKEN }}
+          DRY_RUN: \${{ inputs.dry_run }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          created=/tmp/vercel-created.txt
+          existing=/tmp/vercel-existing.txt
+          failed=/tmp/vercel-failed.txt
+          : > "$created"
+          : > "$existing"
+          : > "$failed"
+
+          while IFS=$'\t' read -r repository project_name || [ -n "\${repository:-}" ]; do
+            [ -n "\${repository:-}" ] || continue
+            echo "::group::Vercel project: $project_name ($repository)"
+            response=/tmp/vercel-project-response.json
+            status=$(curl --silent --show-error -o "$response" -w '%{http_code}' \
+              -H "Authorization: Bearer $VERCEL_TOKEN" \
+              -H "Accept: application/json" \
+              "https://api.vercel.com/v9/projects/$project_name")
+
+            if [ "$status" = "200" ]; then
+              linked_repo=$(jq -r '.link.repo // empty' "$response")
+              linked_type=$(jq -r '.link.type // empty' "$response")
+              if [ "$linked_type" = "github" ] && [ "$linked_repo" = "$repository" ]; then
+                echo "Project already exists and is linked to the expected GitHub repository."
+                echo "$project_name -> $repository (already exists)" >> "$existing"
+              else
+                echo "Project name is already occupied by a different or unlinked project: $project_name" >&2
+                jq '{name, id, link}' "$response" >&2 || true
+                echo "$project_name (project name conflict)" >> "$failed"
+              fi
+            elif [ "$status" = "404" ]; then
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "Would create $project_name and connect it to $repository."
+                echo "$project_name -> $repository (would create)" >> "$created"
+              else
+                payload=$(jq -n \
+                  --arg name "$project_name" \
+                  --arg repo "$repository" \
+                  '{
+                    name: $name,
+                    framework: "astro",
+                    buildCommand: "npm run build",
+                    installCommand: "npm install",
+                    outputDirectory: "dist",
+                    gitRepository: {type: "github", repo: $repo}
+                  }')
+                create_status=$(curl --silent --show-error -o "$response" -w '%{http_code}' \
+                  --request POST \
+                  --url "https://api.vercel.com/v11/projects" \
+                  --header "Authorization: Bearer $VERCEL_TOKEN" \
+                  --header "Content-Type: application/json" \
+                  --header "Accept: application/json" \
+                  --data "$payload")
+                if [ "$create_status" = "200" ] || [ "$create_status" = "201" ]; then
+                  returned_name=$(jq -r '.name // empty' "$response")
+                  returned_repo=$(jq -r '.link.repo // empty' "$response")
+                  if [ "$returned_name" = "$project_name" ] && [ "$returned_repo" = "$repository" ]; then
+                    echo "Created and connected Vercel project successfully. Initial deployment should start from the connected main branch."
+                    echo "$project_name -> $repository (created)" >> "$created"
+                  else
+                    echo "Vercel API returned success but the project/repository link could not be verified." >&2
+                    jq '{name, id, link, error}' "$response" >&2 || true
+                    echo "$project_name (created but verification failed)" >> "$failed"
+                  fi
+                else
+                  echo "Vercel project creation failed for $project_name (HTTP $create_status)." >&2
+                  jq '{error}' "$response" >&2 || cat "$response" >&2
+                  echo "$project_name (API HTTP $create_status)" >> "$failed"
+                fi
+              fi
+            else
+              echo "Could not reliably check project $project_name (HTTP $status)." >&2
+              jq '{error}' "$response" >&2 || cat "$response" >&2
+              echo "$project_name (lookup HTTP $status)" >> "$failed"
+            fi
+            echo "::endgroup::"
+          done < /tmp/vercel-projects.tsv
+
+          {
+            echo "## Vercel derivative provisioning"
+            echo
+            echo "### Created or planned"
+            if [ -s "$created" ]; then sed 's/^/- /' "$created"; else echo "- None"; fi
+            echo
+            echo "### Already configured"
+            if [ -s "$existing" ]; then sed 's/^/- /' "$existing"; else echo "- None"; fi
+            echo
+            echo "### Failed"
+            if [ -s "$failed" ]; then sed 's/^/- /' "$failed"; else echo "- None"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -s "$failed" ]; then
+            echo "One or more Vercel projects could not be provisioned or verified." >&2
+            exit 1
+          fi
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run completed. No Vercel projects were created or changed."
+          else
+            echo "Vercel project provisioning completed."
+          fi
