@@ -90,8 +90,10 @@ jobs:
 
             if [ "$status" = "200" ]; then
               linked_repo=$(jq -r '.link.repo // empty' "$response")
+              linked_org=$(jq -r '.link.org // empty' "$response")
+              linked_full_repo="$linked_org/$linked_repo"
               linked_type=$(jq -r '.link.type // empty' "$response")
-              if [ "$linked_type" = "github" ] && [ "$linked_repo" = "$repository" ]; then
+              if [ "$linked_type" = "github" ] && [ "$linked_full_repo" = "$repository" ]; then
                 echo "Project already exists and is linked to the expected GitHub repository."
                 echo "$project_name -> $repository (already exists)" >> "$existing"
               else
@@ -125,7 +127,9 @@ jobs:
                 if [ "$create_status" = "200" ] || [ "$create_status" = "201" ]; then
                   returned_name=$(jq -r '.name // empty' "$response")
                   returned_repo=$(jq -r '.link.repo // empty' "$response")
-                  if [ "$returned_name" = "$project_name" ] && [ "$returned_repo" = "$repository" ]; then
+                  returned_org=$(jq -r '.link.org // empty' "$response")
+                  returned_full_repo="$returned_org/$returned_repo"
+                  if [ "$returned_name" = "$project_name" ] && [ "$returned_full_repo" = "$repository" ]; then
                     echo "Created and connected Vercel project successfully. Initial deployment should start from the connected main branch."
                     echo "$project_name -> $repository (created)" >> "$created"
                   else
