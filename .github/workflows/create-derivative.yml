@@ -19,6 +19,10 @@ on:
         description: 'Optional Cloudflare Pages project name; defaults to the repository name'
         required: false
         type: string
+      vercel_project_name:
+        description: 'Optional Vercel project name; defaults to the repository name'
+        required: false
+        type: string
       dry_run:
         description: 'When true, only preview and validate; do not create repositories or Pages projects'
         required: true
@@ -52,6 +56,7 @@ jobs:
           CREATION_MODE: ${{ inputs.creation_mode }}
           REPOSITORY_NAME: ${{ inputs.repository_name }}
           PAGES_PROJECT_NAME: ${{ inputs.pages_project_name }}
+          VERCEL_PROJECT_NAME: ${{ inputs.vercel_project_name }}
           START_NUMBER: ${{ inputs.start_number }}
           END_NUMBER: ${{ inputs.end_number }}
           GH_TOKEN: ${{ secrets.DERIVATIVE_ADMIN_TOKEN }}
@@ -73,13 +78,18 @@ jobs:
               exit 1
             fi
             project_name="${PAGES_PROJECT_NAME:-${REPOSITORY_NAME,,}}"
+            vercel_project="${VERCEL_PROJECT_NAME:-${REPOSITORY_NAME,,}}"
+            if ! [[ "$vercel_project" =~ ^[a-z0-9][a-z0-9-]{0,99}$ ]]; then
+              echo "Vercel project names must be 1-100 lowercase letters, numbers, or hyphens, and start with a letter or number." >&2
+              exit 1
+            fi
             if ! [[ "$project_name" =~ ^[a-z0-9][a-z0-9-]{0,57}$ ]]; then
               echo "Cloudflare Pages project names must be 1-58 lowercase letters, numbers, or hyphens, and start with a letter or number." >&2
               exit 1
             fi
           elif [ "$CREATION_MODE" = "range" ]; then
-            if [ -n "$PAGES_PROJECT_NAME" ]; then
-              echo "Custom Cloudflare Pages project name is only supported in single mode; range mode uses each repository name." >&2
+            if [ -n "$PAGES_PROJECT_NAME" ] || [ -n "$VERCEL_PROJECT_NAME" ]; then
+              echo "Custom Cloudflare Pages and Vercel project names are only supported in single mode; range mode uses each repository name." >&2
               exit 1
             fi
             if ! [[ "$START_NUMBER" =~ ^[0-9]+$ ]] || ! [[ "$END_NUMBER" =~ ^[0-9]+$ ]]; then
@@ -107,6 +117,7 @@ jobs:
           CREATION_MODE: ${{ inputs.creation_mode }}
           REPOSITORY_NAME: ${{ inputs.repository_name }}
           PAGES_PROJECT_NAME: ${{ inputs.pages_project_name }}
+          VERCEL_PROJECT_NAME: ${{ inputs.vercel_project_name }}
           START_NUMBER: ${{ inputs.start_number }}
           END_NUMBER: ${{ inputs.end_number }}
           GH_TOKEN: ${{ secrets.DERIVATIVE_ADMIN_TOKEN }}
@@ -223,6 +234,7 @@ jobs:
           CREATION_MODE: ${{ inputs.creation_mode }}
           REPOSITORY_NAME: ${{ inputs.repository_name }}
           PAGES_PROJECT_NAME: ${{ inputs.pages_project_name }}
+          VERCEL_PROJECT_NAME: ${{ inputs.vercel_project_name }}
           START_NUMBER: ${{ inputs.start_number }}
           END_NUMBER: ${{ inputs.end_number }}
         run: |
@@ -247,7 +259,8 @@ jobs:
           for name in "${names[@]}"; do
             target="$owner/$name"
             project_name="${PAGES_PROJECT_NAME:-${name,,}}"
-            echo "::group::Processing $target (Pages: $project_name)"
+            vercel_project="${VERCEL_PROJECT_NAME:-${name,,}}"
+            echo "::group::Processing $target (Pages: $project_name; Vercel: $vercel_project)"
 
             if gh repo view "$target" >/dev/null 2>&1; then
               echo "Repository already exists; checking whether it needs initial code."
@@ -278,7 +291,7 @@ jobs:
             git remote remove derivative 2>/dev/null || true
             git remote add derivative "https://x-access-token:$GH_TOKEN@github.com/$target.git"
             if git push derivative HEAD:main; then
-              printf '%s\t%s\n' "$target" "$project_name" >> "$created_file"
+              printf '%s\t%s\t%s\n' "$target" "$project_name" "$vercel_project" >> "$created_file"
               echo "Created, seeded, and configured: $target (Pages: $project_name)"
             else
               echo "Initial code push failed: $target" >&2
@@ -301,8 +314,8 @@ jobs:
             if (repository && pagesProject) byRepo.set(repository, { repository, pages_project: pagesProject });
           }
           for (const line of fs.readFileSync('/tmp/created-derivatives.tsv', 'utf8').trim().split('\n').filter(Boolean)) {
-            const [repository, pages_project] = line.split('\t');
-            byRepo.set(repository, { repository, pages_project });
+            const [repository, pages_project, vercel_project] = line.split('\t');
+            byRepo.set(repository, { repository, pages_project, vercel_project });
           }
           fs.writeFileSync(registryPath, JSON.stringify([...byRepo.values()], null, 2) + '\n');
           NODE
