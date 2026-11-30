@@ -33,10 +33,10 @@ jobs:
       - name: Validate registry and prepare project list
         id: list
         env:
-          DRY_RUN: \${{ inputs.dry_run }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "\${VERCEL_TOKEN:-}" ]; then
+          if [ -z "${VERCEL_TOKEN:-}" ]; then
             echo "VERCEL_TOKEN is missing." >&2
             exit 1
           fi
@@ -65,12 +65,10 @@ jobs:
           console.log('Validated ' + lines.length + ' registered derivative project(s).');
           NODE
         env:
-          VERCEL_TOKEN: \${{ secrets.VERCEL_TOKEN }}
-
       - name: Create or verify Vercel projects
         env:
-          VERCEL_TOKEN: \${{ secrets.VERCEL_TOKEN }}
-          DRY_RUN: \${{ inputs.dry_run }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
         shell: bash
         run: |
           set -uo pipefail
@@ -81,8 +79,8 @@ jobs:
           : > "$existing"
           : > "$failed"
 
-          while IFS=$'\t' read -r repository project_name || [ -n "\${repository:-}" ]; do
-            [ -n "\${repository:-}" ] || continue
+          while IFS=$'\t' read -r repository project_name || [ -n "${repository:-}" ]; do
+            [ -n "${repository:-}" ] || continue
             echo "::group::Vercel project: $project_name ($repository)"
             response=/tmp/vercel-project-response.json
             status=$(curl --silent --show-error -o "$response" -w '%{http_code}' \
