@@ -64,7 +64,7 @@ jobs:
           fs.writeFileSync('/tmp/vercel-projects.tsv', lines.join('\n') + (lines.length ? '\n' : ''));
           console.log('Validated ' + lines.length + ' registered derivative project(s).');
           NODE
-        env:
+
       - name: Create or verify Vercel projects
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
